@@ -44,14 +44,17 @@ Fork 自 [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt)，
 GitHub 的仓库缓存总额度是 10 GB，`dl` 和 ccache 共用，所以 ccache 上限设得比较保守；
 觉得 ccache 抢了 `dl` 的空间就把 `CCACHE_MAXSIZE` 调小。
 
-## 关于 tailscale
+## 关于 golang / tailscale
 
-`luci-app-tailscale-community` / `tailscale` 要求 Go >= 1.27.1，25.12 自带的 golang 版本不够。
-`diy-part1` 已把 golang feed 换成 `sbwml/packages_lang_golang@27.x`，但这条链路还没完全验证，
-所以默认仍在 `diy-part2` 里把这三组配置移出固件。
+25.12 的 Go 包（adguardhome、tailscale、cloudflared、telegraf、xray-core …）都硬编码依赖
+`golang1.27/host`，上游 feed 里就有 `golang1.27`（Go 1.27.4）。
+**不要整目录替换 `feeds/packages/lang/golang`** —— 换个只提供 `golang` 包名的仓库，
+所有 Go 包都会报 `has a build dependency on 'golang1.27/host', which does not exist`，
+编译到 adguardhome 时直接失败。
 
-想试：Actions → Run workflow → 勾选 `enable_tailscale`。
-如果构建失败，看日志里 tailscale 包的 Go 版本报错，再决定是继续用 golang 27.x feed 还是等上游。
+tailscale 要求 Go >= 1.27.1，1.27.4 已满足，所以默认保留 tailscale。
+只有在 Go 版本确实不够、需要临时出一版固件时，才在 Run workflow 里把 `enable_tailscale` 取消勾选，
+`diy-part2.sh` 会把 `tailscale` / `luci-app-tailscale-community` / 对应 i18n 三组配置一起摘掉。
 
 ## 本地编译
 

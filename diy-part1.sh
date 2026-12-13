@@ -52,16 +52,20 @@ clone_pkg() {
   fi
 }
 
-# ---------------- 1. 替换 golang feed 到 1.27.x ----------------
-echo "==> 替换 golang feed -> sbwml/packages_lang_golang (27.x)"
-rm -rf feeds/packages/lang/golang
-git clone --depth 1 --single-branch -b 27.x \
-  https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
-if [ -z "$(find feeds/packages/lang/golang -name Makefile -print -quit)" ]; then
-  echo "::error::golang feed 替换后找不到 Makefile" >&2
-  exit 1
-fi
-echo "    golang feed @ $(git -C feeds/packages/lang/golang rev-parse --short HEAD)"
+# ---------------- 1. 关于 golang feed：不要替换 ----------------
+# 25.12 的 Go 包全部写死了 PKG_BUILD_DEPENDS:=golang1.27/host
+# （adguardhome / tailscale / cloudflared / telegraf / xray-core … 都是），
+# 而 feeds/packages 里正好有 golang1.27，版本是 Go 1.27.4 —— tailscale 要求的
+# >= 1.27.1 本来就已经满足。
+#
+# 之前这里用 sbwml/packages_lang_golang@27.x 把整个 lang/golang 目录替换掉，
+# 那个仓库提供的包名是 golang（1.27.5），不是 golang1.27，于是所有 Go 包在
+# make 阶段都会报：
+#   WARNING: Makefile '...' has a build dependency on 'golang1.27/host', which does not exist
+# 编译到 adguardhome 时会直接找不到工具链而失败。
+#
+# 结论：Go 版本交给上游 feed，不要整目录替换。真要换版本，先把包名对齐（见 REVIEW-v2.md）。
+echo "==> 使用 feeds 自带的 golang1.27（不替换 golang feed）"
 
 # ---------------- 2. 摘掉 feeds 里要覆盖的包 ----------------
 # 先删 package/feeds 下的软链，再删 feeds 里的源码目录；最后统一清一次悬空链接

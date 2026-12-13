@@ -14,9 +14,7 @@
 | --- | --- |
 | 分支统一 | builder 与 checker 都已是 `openwrt-25.12`，不再"检测 A 编译 B" |
 | feeds 顺序 | 改成 `feeds update/install` → `diy-part1`，所以 `rm -rf feeds/...` 现在**真的生效**了（基线里那几句是死代码） |
-| golang feed | 换成 `sbwml/packages_lang_golang@27.x`，为 tailscale 的 Go 版本要求铺路 |
 | Rust | `download-ci-llvm=false` 规避 CI 工件 404 |
-| 编译兜底 | 编译前 `defconfig` 后摘掉 tailscale，保证固件能出来 |
 | 目标目录 | 用 `find` 探测 targets 目录，比 `cd */ *` 稳 |
 
 `.config` 也已经是 25.12 的：和 `1.config` 相比新增 59 个 `=y`（dropbear 新选项、binutils 2.44 等）、
@@ -25,6 +23,47 @@
 ---
 
 ## 1. 仍然存在、并且会实际影响你的问题
+
+### P0-0（本次构建日志暴露的）golang 换源让所有 Go 包失去了工具链
+
+`diy-part1.sh` 里：
+
+```bash
+rm -rf feeds/packages/lang/golang
+git clone https://github.com/sbwml/packages_lang_golang -b 27.x feeds/packages/lang/golang
+```
+
+构建日志里刷屏的就是它的后果：
+
+```
+WARNING: Makefile 'package/feeds/packages/adguardhome/Makefile' has a build dependency
+         on 'golang1.27/host', which does not exist
+（cloudflared / tailscale / telegraf / xray-core 同样）
+```
+
+原因：25.12 的 Go 包**全部写死** `PKG_BUILD_DEPENDS:=golang1.27/host`
+（我核对了 `immortalwrt/packages@openwrt-25.12` 里的 adguardhome / tailscale / cloudflared / xray-core，
+四个都是这一行），而上游 `lang/golang/` 下正好有 `golang1.27`，版本是 **Go 1.27.4**。
+
+sbwml 那个仓库的 Makefile 是 `PKG_NAME:=golang`（1.27.5），**包名不是 `golang1.27`**，
+整目录替换之后 `golang1.27` 就从依赖图里消失了。
+
+影响：`make download` 只是解析依赖、不做编译，所以现在看着还能跑；**进入编译阶段后，
+adguardhome（你 `.config` 里是 `=y`）会因为找不到 `golang1.27` 的工具链目标而失败**，
+典型报错是 `No rule to make target '.../staging_dir/host/stamp/.golang1.27_installed'`。
+
+顺带纠正一个误判：tailscale 要求 Go >= 1.27.1，上游 `golang1.27` = **1.27.4 早就满足**；
+日志里那句"runner 上实际是 1.26.10"说的是 `actions/setup-go` 装的宿主 Go，
+和编译软件包用的 `golang1.27/host`（OpenWrt 自己从源码编）不是一回事。
+所以"禁用 tailscale"这层 workaround 其实是多余的。
+
+**修复**：删掉这两行，Go 版本交给 feed。新版 `diy-part1.sh` 已经删了，
+并把 `enable_tailscale` 默认改成 `true`。
+
+> 如果以后确实需要比 feed 更新的 Go（比如某个包 go.mod 要求 1.27.5），不要整目录替换，
+> 有两种安全做法：① 等上游 feed 升级；② 克隆 sbwml 的仓库后把
+> `PKG_NAME:=golang` 改成 `PKG_NAME:=golang1.27`（同时保留目录结构），
+> 让包名和整棵树的依赖对齐 —— 后者属于非常规操作，每次上游变动都要重新检查。
 
 ### P0-1 缓存每次都被自己删掉（这就是"越编越慢"的主因）
 
@@ -76,7 +115,8 @@ make defconfig
 `luci-app-tailscale-xxx` 一起误删。
 
 **修复**：搬到 `diy-part2.sh`，三组配置一起精确删除，并且由 workflow 输入
-`enable_tailscale` 控制（默认仍关闭，保持你现在能出固件的状态）。删了几项会打印出来。
+`enable_tailscale` 控制。P0-0 修好之后这个开关默认打开（tailscale 本来就能编），
+只有在 Go 版本确实不够时才需要关掉。
 
 ### P0-4 升级插件要访问 GitHub，但仓库是私有的
 
@@ -214,7 +254,7 @@ body 里列出上游 commit、`.config` 校验、tailscale 开关状态和完整
 
 ## 3. 行为变化（需要你知道）
 
-- 手动运行多了输入 `enable_tailscale`（默认 `false`，和现在的行为一致；勾上就保留 tailscale）。
+- 手动运行多了输入 `enable_tailscale`（默认 `true`，即保留 tailscale；P0-0 修好之后它本来就能编）。
 - 新增三种附件：`build-info.txt`、`config.dropped`、`pkg-revisions.txt`（连同 `config.actual`、`sha256sums`）。
 - artifact 名、Release tag 格式（`YYYY.MM.DD-HHMM`）、保留策略（3 个 Release / 5 次 run）都不变。
 - 第一次跑完之后，`config.dropped` 里如果出现你认识的包，说明它被 `defconfig` 丢了，需要回到 `.config` 补。
@@ -245,9 +285,9 @@ Windows 上提交可能丢执行位，workflow 里我加了兜底 `chmod +x`，�
 
 ## 5. 还需要你验证的三件事
 
-1. **tailscale 到底还缺什么**：`diy-part1` 已经把 golang feed 换成 27.x，
-   理论上 tailscale 可以编了。下次手动跑时勾上 `enable_tailscale` 试一次；
-   如果还报 Go 版本，看 `feeds/packages/lang/golang/Makefile` 里实际生效的
-   `GOLANG_VERSION`，以及 tailscale 的 `PKG_GO_MOD` 约束。
+1. **确认 P0-0 的修复**：删掉 golang 换源后，日志里不该再出现
+   `golang1.27/host ... does not exist`，并且 adguardhome / tailscale 都能编过。
+   如果还有包报 Go 版本不够，看那个包源码树里的 `go.mod` 要求的版本，
+   和 `feeds/packages/lang/golang/golang1.27/Makefile` 的 `GO_VERSION_PATCH` 对比。
 2. **仓库可见性**：在线升级插件要能匿名访问 Release，见 P0-4。
 3. **镜像大小**：6144 MiB 是不是真的需要；不需要就改 `config.append`。

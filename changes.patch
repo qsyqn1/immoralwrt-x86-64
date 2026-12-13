@@ -26,9 +26,9 @@ diff --git a/.github/workflows/ImmortalWrt-builder.yml b/.github/workflows/Immor
    workflow_dispatch:
 +    inputs:
 +      enable_tailscale:
-+        description: "保留 tailscale（默认关闭：golang 版本约束未解决前会编译失败）"
++        description: "编译 tailscale（golang1.27 = Go 1.27.4，已满足 >=1.27.1）"
 +        type: boolean
-+        default: false
++        default: true
 +
 +permissions:
 +  contents: write   # 发布 Release / 打 tag
@@ -690,7 +690,7 @@ diff --git a/.github/workflows/update-checker.yml b/.github/workflows/update-che
 diff --git a/diy-part1.sh b/diy-part1.sh
 --- a/diy-part1.sh
 +++ b/diy-part1.sh
-@@ -1,51 +1,97 @@
+@@ -1,51 +1,101 @@
  #!/bin/bash
  #
 -# https://github.com/P3TERX/Actions-OpenWrt
@@ -737,30 +737,7 @@ diff --git a/diy-part1.sh b/diy-part1.sh
 +  local dest="package/$dir"
  
 -# 1. 清理可能存在的重复包 (防止编译冲突)
-+  echo "==> $dir <= $url ${ref:+@ $ref}"
-+  rm -rf "$dest"
-+  if [ -n "$ref" ]; then
-+    git clone --depth 1 --single-branch --branch "$ref" "$url" "$dest"
-+  else
-+    git clone --depth 1 --single-branch "$url" "$dest"
-+  fi
-+
-+  if [ -z "$(find "$dest" -name Makefile -print -quit)" ]; then
-+    echo "::error::$dest 里没有 Makefile，插件路径不对，编译时会被静默忽略" >&2
-+    exit 1
-+  fi
-+
-+  local sha
-+  sha="$(git -C "$dest" rev-parse HEAD)"
-+  echo "    $dir @ $sha"
-+  if [ -n "$REVISIONS" ]; then
-+    printf '%s %s %s\n' "$dir" "$url" "$sha" >> "$REVISIONS"
-+  fi
-+}
-+
-+# ---------------- 1. 替换 golang feed 到 1.27.x ----------------
-+echo "==> 替换 golang feed -> sbwml/packages_lang_golang (27.x)"
- rm -rf feeds/packages/lang/golang
+-rm -rf feeds/packages/lang/golang
 -git clone https://github.com/sbwml/packages_lang_golang -b 27.x feeds/packages/lang/golang
 -# 2. 强力清除 ImmortalWrt 自带的旧版 v2ray-geodata 和 mosdns
 -# 使用 feeds 命令卸载可以防止软链接残留
@@ -775,13 +752,13 @@ diff --git a/diy-part1.sh b/diy-part1.sh
 -rm -rf feeds/luci/applications/luci-app-easytier
 -rm -rf feeds/luci/applications/luci-app-adguardhome
 -rm -rf feeds/packages/net/v2ray-geodata
-+git clone --depth 1 --single-branch -b 27.x \
-+  https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
-+if [ -z "$(find feeds/packages/lang/golang -name Makefile -print -quit)" ]; then
-+  echo "::error::golang feed 替换后找不到 Makefile" >&2
-+  exit 1
-+fi
-+echo "    golang feed @ $(git -C feeds/packages/lang/golang rev-parse --short HEAD)"
++  echo "==> $dir <= $url ${ref:+@ $ref}"
++  rm -rf "$dest"
++  if [ -n "$ref" ]; then
++    git clone --depth 1 --single-branch --branch "$ref" "$url" "$dest"
++  else
++    git clone --depth 1 --single-branch "$url" "$dest"
++  fi
  
 -# 2. 克隆插件 (增加 --depth=1 加速编译)
 -echo "Cloning custom packages..."
@@ -796,6 +773,34 @@ diff --git a/diy-part1.sh b/diy-part1.sh
 -git clone --depth=1 https://github.com/qsyqn1/luci-app-onlineupgrade.git package/luci-app-onlineupgrade
 -# git clone -b dev https://github.com/Blueplanet20120/luci-app-romupdate.git
 -git clone --depth=1 https://github.com/vernesong/OpenClash.git package/OpenClash
++  if [ -z "$(find "$dest" -name Makefile -print -quit)" ]; then
++    echo "::error::$dest 里没有 Makefile，插件路径不对，编译时会被静默忽略" >&2
++    exit 1
++  fi
++
++  local sha
++  sha="$(git -C "$dest" rev-parse HEAD)"
++  echo "    $dir @ $sha"
++  if [ -n "$REVISIONS" ]; then
++    printf '%s %s %s\n' "$dir" "$url" "$sha" >> "$REVISIONS"
++  fi
++}
++
++# ---------------- 1. 关于 golang feed：不要替换 ----------------
++# 25.12 的 Go 包全部写死了 PKG_BUILD_DEPENDS:=golang1.27/host
++# （adguardhome / tailscale / cloudflared / telegraf / xray-core … 都是），
++# 而 feeds/packages 里正好有 golang1.27，版本是 Go 1.27.4 —— tailscale 要求的
++# >= 1.27.1 本来就已经满足。
++#
++# 之前这里用 sbwml/packages_lang_golang@27.x 把整个 lang/golang 目录替换掉，
++# 那个仓库提供的包名是 golang（1.27.5），不是 golang1.27，于是所有 Go 包在
++# make 阶段都会报：
++#   WARNING: Makefile '...' has a build dependency on 'golang1.27/host', which does not exist
++# 编译到 adguardhome 时会直接找不到工具链而失败。
++#
++# 结论：Go 版本交给上游 feed，不要整目录替换。真要换版本，先把包名对齐（见 REVIEW-v2.md）。
++echo "==> 使用 feeds 自带的 golang1.27（不替换 golang feed）"
++
 +# ---------------- 2. 摘掉 feeds 里要覆盖的包 ----------------
 +# 先删 package/feeds 下的软链，再删 feeds 里的源码目录；最后统一清一次悬空链接
 +for p in v2ray-geodata mosdns luci-app-mosdns luci-app-lucky luci-app-easytier luci-app-adguardhome; do
@@ -884,11 +889,11 @@ diff --git a/diy-part2.sh b/diy-part2.sh
 +  echo "::warning::没找到 $RUST_MK，Rust 相关包可能受影响"
 +fi
 +
-+# ---------------- 3. tailscale 临时禁用 ----------------
-+# tailscale 要求 Go >= 1.27.1，而 25.12 自带的 golang 版本不够；虽然 diy-part1 已经把
-+# golang feed 换成 27.x，但这条链路还没验证通过，先用输入开关控制：
-+#   打开方式：workflow 手动运行时勾选 enable_tailscale
-+if [ "${ENABLE_TAILSCALE:-false}" != "true" ]; then
++# ---------------- 3. tailscale 兜底开关 ----------------
++# 25.12 的 Go 包依赖 golang1.27（Go 1.27.4），tailscale 要求 >= 1.27.1 本来就满足，
++# 所以默认保留 tailscale。只有在 Go 版本又不够、需要临时出固件时，才把
++# workflow 里的 enable_tailscale 设成 false 把它摘掉。
++if [ "${ENABLE_TAILSCALE:-true}" != "true" ]; then
 +  if grep -qE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config; then
 +    n="$(grep -cE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config)"
 +    sed -i -E '/^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$/d' .config
@@ -943,7 +948,7 @@ diff --git a/install-env.sh b/install-env.sh
 diff --git a/README.md b/README.md
 --- a/README.md
 +++ b/README.md
-@@ -1,7 +1,74 @@
+@@ -1,7 +1,77 @@
 -frok自:https://github.com/P3TERX/Actions-OpenWrt
 -修改config，增加常用插件，固件容量，驱动等
 -修改diy-part2.sh：diy后台登陆logo，页脚信息
@@ -996,14 +1001,17 @@ diff --git a/README.md b/README.md
 +GitHub 的仓库缓存总额度是 10 GB，`dl` 和 ccache 共用，所以 ccache 上限设得比较保守；
 +觉得 ccache 抢了 `dl` 的空间就把 `CCACHE_MAXSIZE` 调小。
 +
-+## 关于 tailscale
++## 关于 golang / tailscale
 +
-+`luci-app-tailscale-community` / `tailscale` 要求 Go >= 1.27.1，25.12 自带的 golang 版本不够。
-+`diy-part1` 已把 golang feed 换成 `sbwml/packages_lang_golang@27.x`，但这条链路还没完全验证，
-+所以默认仍在 `diy-part2` 里把这三组配置移出固件。
++25.12 的 Go 包（adguardhome、tailscale、cloudflared、telegraf、xray-core …）都硬编码依赖
++`golang1.27/host`，上游 feed 里就有 `golang1.27`（Go 1.27.4）。
++**不要整目录替换 `feeds/packages/lang/golang`** —— 换个只提供 `golang` 包名的仓库，
++所有 Go 包都会报 `has a build dependency on 'golang1.27/host', which does not exist`，
++编译到 adguardhome 时直接失败。
 +
-+想试：Actions → Run workflow → 勾选 `enable_tailscale`。
-+如果构建失败，看日志里 tailscale 包的 Go 版本报错，再决定是继续用 golang 27.x feed 还是等上游。
++tailscale 要求 Go >= 1.27.1，1.27.4 已满足，所以默认保留 tailscale。
++只有在 Go 版本确实不够、需要临时出一版固件时，才在 Run workflow 里把 `enable_tailscale` 取消勾选，
++`diy-part2.sh` 会把 `tailscale` / `luci-app-tailscale-community` / 对应 i18n 三组配置一起摘掉。
 +
 +## 本地编译
 +

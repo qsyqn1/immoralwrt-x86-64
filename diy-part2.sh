@@ -35,11 +35,11 @@ else
   echo "::warning::没找到 $RUST_MK，Rust 相关包可能受影响"
 fi
 
-# ---------------- 3. tailscale 临时禁用 ----------------
-# tailscale 要求 Go >= 1.27.1，而 25.12 自带的 golang 版本不够；虽然 diy-part1 已经把
-# golang feed 换成 27.x，但这条链路还没验证通过，先用输入开关控制：
-#   打开方式：workflow 手动运行时勾选 enable_tailscale
-if [ "${ENABLE_TAILSCALE:-false}" != "true" ]; then
+# ---------------- 3. tailscale 兜底开关 ----------------
+# 25.12 的 Go 包依赖 golang1.27（Go 1.27.4），tailscale 要求 >= 1.27.1 本来就满足，
+# 所以默认保留 tailscale。只有在 Go 版本又不够、需要临时出固件时，才把
+# workflow 里的 enable_tailscale 设成 false 把它摘掉。
+if [ "${ENABLE_TAILSCALE:-true}" != "true" ]; then
   if grep -qE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config; then
     n="$(grep -cE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config)"
     sed -i -E '/^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$/d' .config
