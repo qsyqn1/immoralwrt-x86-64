@@ -24,6 +24,33 @@
 
 ## 1. 仍然存在、并且会实际影响你的问题
 
+### P0-00（已实际失败）openwrt-bandix 上游 main 的版本号是占位符 `null`
+
+2026-12-13 那次构建就是卡在这里：
+
+```
+make[2] -C package/openwrt-bandix/openwrt-bandix download
+  ERROR: package/openwrt-bandix/openwrt-bandix failed to build.
+```
+
+原因在包自己的 Makefile（`timsaya/openwrt-bandix` **main 分支**，作者 12-11 刚推过）：
+
+```make
+PKG_VERSION:=null
+RUST_BANDIX_VERSION:=null
+PKG_SOURCE_URL:=https://github.com/timsaya/bandix/releases/download/v$(RUST_BANDIX_VERSION)
+```
+
+于是下载地址变成 `.../download/vnull/bandix-null-x86_64.tar.gz` → 404。
+作者的发版脚本只在打 tag 时把版本号替换掉，你 clone 默认分支正好拿到占位符。
+
+巧的是 Makefile 里 x86_64 的 `PKG_HASH:=a951a64b…` 与 v0.12.12 的
+`bandix-0.12.12-x86_64-unknown-linux-musl.tar.gz` 的 sha256 **完全一致** ——
+说明只需要版本号，不需要改 hash。
+
+**修复**：克隆固定到 tag `v0.12.12-r3`（`PKG_VERSION:=0.12.12`，hash 与资产一致）。
+这也是所有第三方插件的通用建议：**固定 tag/commit**，别跟默认分支。
+
 ### P0-0（本次构建日志暴露的）golang 换源让所有 Go 包失去了工具链
 
 `diy-part1.sh` 里：

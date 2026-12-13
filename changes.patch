@@ -690,7 +690,7 @@ diff --git a/.github/workflows/update-checker.yml b/.github/workflows/update-che
 diff --git a/diy-part1.sh b/diy-part1.sh
 --- a/diy-part1.sh
 +++ b/diy-part1.sh
-@@ -1,51 +1,101 @@
+@@ -1,51 +1,104 @@
  #!/bin/bash
  #
 -# https://github.com/P3TERX/Actions-OpenWrt
@@ -820,14 +820,17 @@ diff --git a/diy-part1.sh b/diy-part1.sh
 +find package/feeds -maxdepth 2 -xtype l -delete 2>/dev/null || true
 +
 +# ---------------- 3. 自定义插件 ----------------
-+# 想固定版本就把分支名换成 commit SHA，构建才可复现
++# 第三方插件建议固定 tag/commit：timsaya/openwrt-bandix 就是个现成例子 ——
++# 它 main 分支的 Makefile 里 PKG_VERSION / RUST_BANDIX_VERSION 是占位符 "null"
++# （作者 12-11 推的），于是下载地址变成 .../releases/download/vnull/bandix-null-x86_64.tar.gz，
++# make download 直接 404。固定到 v0.12.12-r3 就正常（hash 与 v0.12.12 资产一致）。
 +clone_pkg mosdns                          https://github.com/sbwml/luci-app-mosdns v5
 +clone_pkg v2ray-geodata                   https://github.com/sbwml/v2ray-geodata
 +clone_pkg lucky                           https://github.com/gdy666/luci-app-lucky
 +clone_pkg luci-app-easytier               https://github.com/EasyTier/luci-app-easytier
 +clone_pkg luci-app-adguardhome            https://github.com/rufengsuixing/luci-app-adguardhome
 +clone_pkg luci-app-bandix                 https://github.com/timsaya/luci-app-bandix
-+clone_pkg openwrt-bandix                  https://github.com/timsaya/openwrt-bandix
++clone_pkg openwrt-bandix                  https://github.com/timsaya/openwrt-bandix v0.12.12-r3
 +clone_pkg luci-app-tailscale-community    https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
 +clone_pkg luci-app-onlineupgrade          https://github.com/qsyqn1/luci-app-onlineupgrade
 +clone_pkg OpenClash                       https://github.com/vernesong/OpenClash
