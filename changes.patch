@@ -1,0 +1,1073 @@
+diff --git a/.github/workflows/ImmortalWrt-builder.yml b/.github/workflows/ImmortalWrt-builder.yml
+--- a/.github/workflows/ImmortalWrt-builder.yml
++++ b/.github/workflows/ImmortalWrt-builder.yml
+@@ -1,8 +1,15 @@
+ #
+-# https://github.com/P3TERX/Actions-OpenWrt
++# immortalwrt x86-64 自动编译（基于 copilot/stabilize-openwrt-build 分支优化）
+ #
+-# File: .github/workflows/openwrt-builder.yml
+-# Description: Build OpenWrt using GitHub Actions
++# 与分支原版的差异（每条都对应一个实际失效或会出错的地方）：
++#   1. 缓存步骤挪到 clone 之后 —— 原版先恢复 /workdir/openwrt/dl 再 `rm -rf openwrt`，缓存每次被删光
++#   2. ccache 真正启用（原版缓存 ./ccache，OpenWrt 用的是 .ccache；且没有 CONFIG_CCACHE）
++#   3. action 全部固定主版本，不再用 @main / @master
++#   4. 补 permissions / concurrency / timeout-minutes
++#   5. 编译失败不会继续发布；产物为空直接报错
++#   6. 发布带 sha256sums + build-info + 上游 commit
++#   7. defconfig 之后核对关键符号，并输出「被丢弃的符号」清单
++#   8. tailscale 的临时禁用逻辑搬到 diy-part2.sh，用 workflow 输入控制，不再改在编译步骤里
+ #
+ 
+ name: immortalwrt X86-64 Builder
+@@ -10,134 +17,125 @@
+ on:
+   repository_dispatch:
+   workflow_dispatch:
++    inputs:
++      enable_tailscale:
++        description: "保留 tailscale（默认关闭：golang 版本约束未解决前会编译失败）"
++        type: boolean
++        default: false
++
++permissions:
++  contents: write   # 发布 Release / 打 tag
++  actions: write    # 清理旧 run
++
++concurrency:
++  group: builder-${{ github.ref }}
++  cancel-in-progress: false
+ 
+ env:
+   REPO_URL: https://github.com/immortalwrt/immortalwrt
+   REPO_BRANCH: openwrt-25.12
++  WORKDIR: /workdir
+   FEEDS_CONF: feeds.conf.default
+   CONFIG_FILE: .config
+   DIY_P1_SH: diy-part1.sh
+   DIY_P2_SH: diy-part2.sh
+-  UPLOAD_BIN_DIR: false
+-  UPLOAD_FIRMWARE: true
+-  UPLOAD_RELEASE: true
+   TZ: Asia/Shanghai
+   GOTOOLCHAIN: auto
++  CCACHE_MAXSIZE: 1G
++  UPLOAD_RELEASE: "true"
++  # 布尔输入在 event.inputs 里是字符串，未勾选时为 'true' 字符串也要能识别
++  ENABLE_TAILSCALE: ${{ github.event.inputs.enable_tailscale == 'true' && 'true' || 'false' }}
++
++defaults:
++  run:
++    shell: bash
+ 
+ jobs:
+   build:
+     runs-on: ubuntu-24.04
++    timeout-minutes: 350
+ 
+     steps:
+       - name: 检查系统空间
+         run: |
+-          df -h
+-          lsblk
++          df -hT
+           free -h
+ 
+-      - name: 检查 /mnt 是否已挂载
+-        id: check-mnt
+-        run: |
+-          if mountpoint -q /mnt; then
+-            echo "mnt_exists=true" >> $GITHUB_OUTPUT
+-            echo "/mnt is mounted"
+-          else
+-            echo "mnt_exists=false" >> $GITHUB_OUTPUT
+-            echo "/mnt is not mounted, skipping maximize-build-space"
+-          fi
+-
+-      - name: 空间清理与优化 (物理腾挪)
+-        run: |
+-          sudo rm -rf /usr/share/dotnet
+-          sudo rm -rf /usr/local/lib/android
+-          sudo rm -rf /opt/ghc
+-          sudo rm -rf /opt/hostedtoolcache/CodeQL
+-          sudo docker image prune -a -f || true
++      - name: 释放磁盘空间
++        run: |
++          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
++                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
++          sudo docker image prune -a -f >/dev/null 2>&1 || true
+           sudo apt-get clean
+-          echo "清理后的磁盘状态："
+-          df -h
+-
+-      - name: 最大化构建空间后检查构建空间
+-        run: |
+-          df -h
+-          lsblk
+-          free -h
+-
+-      - name: 结账代码
+-        uses: actions/checkout@v4
++          df -hT
++
++      - name: 检出本仓库
++        uses: actions/checkout@v7
++        with:
++          persist-credentials: false
+ 
+       - name: 安装 Go 1.27.4
+         uses: actions/setup-go@v5
+         with:
+           go-version: '1.27.4'
+           check-latest: true
+-
+-      - name: 验证 Go 版本
+-        run: |
+-          set -eux
+-          go version
+-          go env GOPATH GOROOT GOTOOLCHAIN
+-          echo "GOTOOLCHAIN=${GOTOOLCHAIN:-auto}"
+ 
+       - name: 初始化环境
+         env:
+           DEBIAN_FRONTEND: noninteractive
+         run: |
+-          set -eux
+-          sudo -E apt-get update
+-          sudo -E apt-get install -y --no-install-recommends \
+-            ack antlr3 asciidoc autoconf automake autopoint \
+-            binutils bison build-essential bzip2 ccache clang cmake cpio curl \
+-            device-tree-compiler ecj fastjar flex gawk gettext git g++ \
+-            libglib2.0-dev libgmp3-dev libmpc-dev libmpfr-dev libncurses-dev \
+-            libreadline-dev libssl-dev libtool llvm lld make nano ninja-build \
+-            p7zip p7zip-full patch pkgconf python3 python3-dev python3-setuptools \
+-            python3-pyelftools qemu-utils rsync scons squashfs-tools subversion swig \
+-            texinfo uglifyjs unzip vim wget xz-utils zlib1g-dev
+-          sudo -E apt-get clean
++          # 依赖清单收敛到 install-env.sh，本地编译与 CI 共用一份
++          sudo -E bash ./install-env.sh
+           sudo timedatectl set-timezone "$TZ"
+-          sudo mkdir -p /workdir
+-          sudo chown "$USER":"$(id -gn)" /workdir
+-
+-      - name: 验证 qemu-img
+-        run: |
+-          set -eux
++          sudo mkdir -p "$WORKDIR"
++          sudo chown "$USER":"$(id -gn)" "$WORKDIR"
++          go version
+           qemu-img --version
+ 
+-      - name: 缓存 OpenWrt 构建文件
+-        uses: actions/cache@v4
+-        with:
+-          path: |
+-            /workdir/openwrt/dl
+-            /workdir/openwrt/ccache
+-          key: ${{ runner.os }}-immortalwrt-${{ hashFiles('.config', 'diy-part1.sh', 'diy-part2.sh') }}
+-          restore-keys: |
+-            ${{ runner.os }}-immortalwrt-
+-
+       - name: 检查目标分支是否存在
+         run: |
+-          set -eux
+           git ls-remote --exit-code --heads "$REPO_URL" "$REPO_BRANCH" >/dev/null
+-          echo "Using branch: $REPO_BRANCH from $REPO_URL"
++          echo "使用分支: $REPO_BRANCH @ $REPO_URL"
+ 
+       - name: 克隆源代码
+-        working-directory: /workdir
+-        run: |
+-          set -eux
++        working-directory: ${{ env.WORKDIR }}
++        run: |
+           df -hT "$PWD"
+-          if [ -d "openwrt/.git" ]; then
+-            echo "检测到缓存，正在同步远程分支..."
++          if [ -d openwrt/.git ]; then
++            echo "检测到已有源码，同步远程分支"
+             cd openwrt
+             git remote set-url origin "$REPO_URL"
+             git fetch --all --tags --prune
+             git checkout "$REPO_BRANCH" || git checkout -B "$REPO_BRANCH" "origin/$REPO_BRANCH"
+             git reset --hard "origin/$REPO_BRANCH"
+           else
+-            echo "未检测到缓存或目录异常，正在全新克隆..."
+             rm -rf openwrt
+             git clone --depth 1 --branch "$REPO_BRANCH" --single-branch "$REPO_URL" openwrt
+           fi
+-          ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
++          cd openwrt
++          echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
++          git log -1 --format='上游提交: %h %ad %s' --date=iso
++          ln -sfn "$WORKDIR/openwrt" "$GITHUB_WORKSPACE/openwrt"
++
++      # 必须放在 clone 之后：原版先恢复缓存再 `rm -rf openwrt`，等于每次都没缓存
++      - name: 恢复 dl 缓存
++        uses: actions/cache@v6
++        with:
++          path: ${{ env.WORKDIR }}/openwrt/dl
++          key: dl-${{ runner.os }}-${{ env.REPO_BRANCH }}-${{ hashFiles('.config', 'diy-part1.sh', 'diy-part2.sh') }}
++          restore-keys: |
++            dl-${{ runner.os }}-${{ env.REPO_BRANCH }}-
++            dl-${{ runner.os }}-
++
++      - name: 恢复 ccache 缓存
++        uses: actions/cache@v6
++        with:
++          # OpenWrt 的 CONFIG_CCACHE_DIR 为空时默认 $(TOPDIR)/.ccache，不是 ./ccache
++          path: ${{ env.WORKDIR }}/openwrt/.ccache
++          key: ccache-${{ runner.os }}-${{ env.REPO_BRANCH }}-${{ github.run_id }}
++          restore-keys: |
++            ccache-${{ runner.os }}-${{ env.REPO_BRANCH }}-
++            ccache-${{ runner.os }}-
+ 
+       - name: 更新信息流
+         run: cd openwrt && ./scripts/feeds update -a
+@@ -145,125 +143,249 @@
+       - name: 安装订阅源
+         run: cd openwrt && ./scripts/feeds install -a
+ 
+-      - name: 加载自定义信息源
+-        run: |
+-          [ -e "$FEEDS_CONF" ] && cp "$FEEDS_CONF" openwrt/feeds.conf.default
++      - name: 加载自定义信息源（diy-part1）
++        run: |
++          if [ -e "$FEEDS_CONF" ]; then cp -f "$FEEDS_CONF" openwrt/feeds.conf.default; fi
+           chmod +x "$DIY_P1_SH"
++          ( cd openwrt && bash "$GITHUB_WORKSPACE/$DIY_P1_SH" )
++
++      - name: 写入 .config 与 files
++        run: |
++          set -euo pipefail
++          [ -f "$CONFIG_FILE" ] || { echo "::error::仓库根目录缺少 $CONFIG_FILE"; exit 1; }
++          cp -f "$CONFIG_FILE" openwrt/.config
++
++          if [ -f config.append ]; then
++            cat config.append >> openwrt/.config
++          fi
++
++          # ccache 只有在 DEVEL 打开时才可见（config/Config-devel.in: bool "Use ccache" if DEVEL）
++          {
++            echo ""
++            echo "# --- CI 自动追加：启用 ccache ---"
++            echo "CONFIG_DEVEL=y"
++            echo "CONFIG_CCACHE=y"
++            echo 'CONFIG_CCACHE_DIR=""'
++          } >> openwrt/.config
++
++          if [ -d files ]; then
++            mkdir -p openwrt/files
++            cp -a files/. openwrt/files/
++          fi
++          find openwrt/files -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
++
++      - name: 加载自定义配置（diy-part2）
++        env:
++          ENABLE_TAILSCALE: ${{ env.ENABLE_TAILSCALE }}
++        run: |
++          chmod +x "$DIY_P2_SH"
++          ( cd openwrt && bash "$GITHUB_WORKSPACE/$DIY_P2_SH" )
++
++      - name: 生成并校验 .config
++        run: |
++          set -euo pipefail
+           cd openwrt
+-          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+-
+-      - name: 加载自定义配置
+-        run: |
+-          [ -e files ] && cp -a files openwrt/files
+-          [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
+-          chmod +x "$DIY_P2_SH"
+-          cd openwrt
+-          "$GITHUB_WORKSPACE/$DIY_P2_SH"
++          cp .config "$GITHUB_WORKSPACE/config.orig"
++          make defconfig
++          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/config.actual" || true
++          echo "CONFIG_SHA256=$(sha256sum .config | cut -d' ' -f1)" >> "$GITHUB_ENV"
++
++          # 「原来 =y、现在没了」的符号清单，换分支/删包之后主要看这个
++          dropped="$(awk '
++            FNR == NR {
++              if ($0 ~ /^CONFIG_[A-Za-z0-9_]+=y$/) { sub(/=y$/, ""); want[$0] = 1 }
++              next
++            }
++            $0 ~ /^CONFIG_[A-Za-z0-9_]+=/ { n = index($0, "="); have[substr($0, 1, n - 1)] = 1 }
++            END { for (k in want) if (!(k in have)) print k }
++          ' "$GITHUB_WORKSPACE/config.orig" .config | sort)"
++          printf '%s\n' "$dropped" > "$GITHUB_WORKSPACE/config.dropped"
++          dropped_count="$(printf '%s\n' "$dropped" | grep -c . || true)"
++          echo "defconfig 丢弃了 $dropped_count 个原本 =y 的符号（清单见 config.dropped）"
++          if [ "$dropped_count" -gt 0 ]; then
++            printf '%s\n' "$dropped" | head -n 25 || true
++          fi
++
++          # 关键符号守卫：! 开头缺失=失败，其余只告警
++          SYMS="$GITHUB_WORKSPACE/required-symbols.txt"
++          echo "::group::关键配置检查"
++          rc=0
++          if [ -f "$SYMS" ]; then
++            while IFS= read -r line; do
++              case "$line" in ''|\#*) continue ;; esac
++              case "$line" in
++                !*) sym="${line#!}"; level="error" ;;
++                *)  sym="$line";      level="warning" ;;
++              esac
++              if ! grep -qxF "$sym" .config; then
++                echo "::$level::配置项丢失: $sym"
++                if [ "$level" = "error" ]; then rc=1; fi
++              fi
++            done < "$SYMS"
++          else
++            echo "::warning::没有 required-symbols.txt，跳过配置守卫"
++          fi
++          echo "::endgroup::"
++
++          {
++            echo "### 配置检查（$REPO_BRANCH）"
++            echo "- defconfig 丢弃符号: **$dropped_count** 个（见 artifact 内 config.dropped）"
++            echo "- tailscale: $([ "$ENABLE_TAILSCALE" = "true" ] && echo 保留 || echo 已按当前策略移除)"
++          } >> "$GITHUB_STEP_SUMMARY"
++
++          [ "$rc" -eq 0 ] || { echo "配置校验失败，详见上方 ::error::，可编辑 required-symbols.txt 调整"; exit 1; }
++
++          # tailscale 保险：diy-part2 已经删过，但依赖树可能又把它拉回来
++          if [ "$ENABLE_TAILSCALE" != "true" ] && grep -q '^CONFIG_PACKAGE_tailscale=y' .config; then
++            echo "::warning::tailscale 被当作依赖重新拉回，再移除一次"
++            sed -i -E '/^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$/d' .config
++            make defconfig
++            if grep -q '^CONFIG_PACKAGE_tailscale=y' .config; then
++              echo "::warning::tailscale 仍然存在，本次构建大概率会因 Go 版本要求失败"
++            fi
++          fi
+ 
+       - name: 下载软件包
+         id: package
+         run: |
+           cd openwrt
+-          make defconfig
+-          make download -j8
+-          find dl -size -1k -exec rm -f {} \;
+-          find dl -size -1024c -exec ls -l {} \;
+-          find dl -size -1024c -exec rm -f {} \;
+-
+-      - name: 清理 build_dir
+-        run: |
+-          rm -rf openwrt/build_dir/host/build-gcc
++          make -j"$(nproc)" download || {
++            echo "::warning::部分包下载失败，单线程重试一次"
++            make -j1 download V=s || true
++          }
++          find dl -type f -size -1024c -print -delete
+ 
+       - name: 编译固件
+         id: compile
+         env:
+           GOTOOLCHAIN: auto
+         run: |
+-          set -eux
+-          export GOTOOLCHAIN=auto
+-
+           cd openwrt
+-
+-          # 关键修正：当前 OpenWrt 配置中包含 tailscale，
+-          # 该包要求 Go >= 1.27.1，并且当前 runner 上实际是 1.26.10
+-          # 所以先临时禁用 tailscale，避免构建直接因为 Go 版本冲突失败
+-          sed -i '/CONFIG_PACKAGE_tailscale/d' .config || true
+-          sed -i '/CONFIG_PACKAGE_luci-app-tailscale/d' .config || true
+-
+-          # 重新生成配置
+-          make defconfig
+-
+-          make -j1 tools/install || make -j1 tools/install V=s
+-          echo -e "$(nproc) thread compile"
+-          make -j$(nproc) || make -j1 || make -j1 V=s
+-
+-          echo "status=success" >> $GITHUB_OUTPUT
++          export CCACHE_DIR="$PWD/.ccache"
++          mkdir -p "$CCACHE_DIR"
++          ccache --max-size="$CCACHE_MAXSIZE"
++          ccache --zero-stats
++
++          start=$(date +%s)
++          # 不再单独 make -j1 tools/install：make 的依赖链本来就会先编 tools，串行只是白白多花几十分钟
++          make -j"$(nproc)" || {
++            echo "::warning::并行编译失败，回退单线程以拿到完整错误日志"
++            make -j1 V=s
++          }
++          echo "编译耗时: $(( ($(date +%s) - start) / 60 )) 分钟"
++          ccache --show-stats || true
++
++          echo "status=success" >> "$GITHUB_OUTPUT"
+           grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+-          [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+-          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+-
+-      - name: 检查空间使用情况
+-        if: (!cancelled())
+-        run: df -hT
+-
+-      - name: 上传 bin 目录
+-        uses: actions/upload-artifact@main
+-        if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+-        with:
+-          name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+-          path: openwrt/bin
+-
+-      - name: 整理文件
++          [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
++          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
++
++      - name: 收集固件并生成校验和
+         id: organize
+-        if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+-        run: |
+-          set -eux
+-          TARGET_DIR=$(find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d | head -n 1 || true)
+-          if [ -z "$TARGET_DIR" ]; then
+-            echo "No target build output found in openwrt/bin/targets"
+-            exit 1
+-          fi
+-          cd "$TARGET_DIR"
++        run: |
++          set -euo pipefail
++          shopt -s nullglob
++          dirs=(openwrt/bin/targets/*/*)
++          [ "${#dirs[@]}" -eq 1 ] || { echo "::error::targets 目录数量异常: ${dirs[*]}"; exit 1; }
++          cd "${dirs[0]}"
+           rm -rf packages
+-          echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+-          echo "status=success" >> $GITHUB_OUTPUT
++
++          for f in pkg-revisions.txt config.actual config.dropped; do
++            if [ -f "$GITHUB_WORKSPACE/$f" ]; then cp "$GITHUB_WORKSPACE/$f" .; fi
++          done
++
++          # %P 去掉 "./" 前缀、--binary 生成 "hash *file"，与 OpenWrt 自带 sha256sums 格式一致
++          find . -maxdepth 1 -type f ! -name sha256sums ! -name build-info.txt -printf '%P\0' \
++            | sort -z | xargs -0 -r sha256sum --binary > sha256sums
++
++          {
++            echo "branch:     $REPO_BRANCH"
++            echo "upstream:   $UPSTREAM_SHA"
++            echo "config:     sha256:$CONFIG_SHA256"
++            echo "tailscale:  $ENABLE_TAILSCALE"
++            echo "built_at:   $(date -Iseconds)"
++            echo "runner:     $(nproc) vCPU / $(free -g | awk '/Mem:/{print $2}') GiB RAM"
++          } > build-info.txt
++
++          cat build-info.txt
++          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
++          echo "status=success" >> "$GITHUB_OUTPUT"
++
++      - name: 生成 Release 说明
++        run: |
++          {
++            echo "## immortalwrt x86-64 · ${FILE_DATE#_}"
++            echo
++            echo "| 项目 | 值 |"
++            echo "| --- | --- |"
++            echo "| 上游源码 | \`${REPO_URL}\` @ \`${REPO_BRANCH}\` |"
++            echo "| 上游提交 | \`${UPSTREAM_SHA:0:12}\` |"
++            echo "| 上游最近提交 | $(git -C openwrt log -1 --pretty='%h %s') |"
++            echo "| .config | \`sha256:${CONFIG_SHA256:0:16}…\` |"
++            echo "| tailscale | ${ENABLE_TAILSCALE} |"
++            echo
++            echo "### 文件校验（下载后请核对）"
++            echo '```'
++            cat "$FIRMWARE/sha256sums"
++            echo '```'
++          } > release-notes.md
++          cat release-notes.md
+ 
+       - name: 上传固件目录
+-        uses: actions/upload-artifact@main
+-        if: steps.organize.outputs.status == 'success' && !cancelled()
++        uses: actions/upload-artifact@v7
++        if: steps.organize.outputs.status == 'success'
+         with:
+           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+           path: ${{ env.FIRMWARE }}
++          if-no-files-found: error
++          compression-level: 0
++          retention-days: 14
+ 
+       - name: 生成发布标签
+         id: tag
+-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+-        run: |
+-          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+-          touch release.txt
+-          echo "status=success" >> $GITHUB_OUTPUT
++        if: env.UPLOAD_RELEASE == 'true'
++        run: |
++          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
++          echo "status=success" >> "$GITHUB_OUTPUT"
+ 
+       - name: 上传固件到发布版本
+-        uses: softprops/action-gh-release@master
+-        if: steps.tag.outputs.status == 'success' && !cancelled()
++        uses: softprops/action-gh-release@v3
++        if: steps.tag.outputs.status == 'success'
++        with:
++          tag_name: ${{ steps.tag.outputs.release_tag }}
++          name: ${{ steps.tag.outputs.release_tag }}
++          body_path: release-notes.md
++          files: ${{ env.FIRMWARE }}/*
++          fail_on_unmatched_files: true
++          make_latest: true
++          token: ${{ secrets.GITHUB_TOKEN }}
++
++      - name: 写入构建摘要
++        if: always()
++        run: |
++          {
++            echo "### 构建结果"
++            echo "- 分支: \`$REPO_BRANCH\` @ \`${UPSTREAM_SHA:0:12}\`"
++            echo "- 状态: ${{ job.status }}"
++          } >> "$GITHUB_STEP_SUMMARY"
++
++      - name: 清理旧运行记录与旧版本
++        if: always()
++        continue-on-error: true
+         env:
+-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+-        with:
+-          tag_name: ${{ steps.tag.outputs.release_tag }}
+-          body_path: release.txt
+-          files: ${{ env.FIRMWARE }}/*
+-
+-      - name: 删除旧的工作流运行
+-        uses: Mattraks/delete-workflow-runs@main
+-        with:
+-          retain_days: 0
+-          keep_minimum_runs: 2
+-
+-      - name: 移除旧版本
+-        uses: dev-drprasad/delete-older-releases@master
+-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+-        with:
+-          keep_latest: 3
+-          delete_tags: true
+-        env:
+-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          # 用 gh 取代 Mattraks/delete-workflow-runs 和 dev-drprasad/delete-older-releases
++          echo "保留最近 3 个 Release / 5 次运行"
++          gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
++            | tail -n +4 \
++            | while read -r t; do
++                echo "删除 Release $t"
++                gh release delete "$t" --yes --cleanup-tag || true
++              done
++          gh run list --workflow "immortalwrt X86-64 Builder" --limit 100 --json databaseId --jq '.[].databaseId' 2>/dev/null \
++            | tail -n +6 \
++            | while read -r id; do
++                echo "删除运行 $id"
++                gh run delete "$id" || true
++              done
+diff --git a/.github/workflows/update-checker.yml b/.github/workflows/update-checker.yml
+--- a/.github/workflows/update-checker.yml
++++ b/.github/workflows/update-checker.yml
+@@ -1,59 +1,74 @@
+ #
+-# https://github.com/P3TERX/Actions-OpenWrt
++# 上游更新检测：immortalwrt/openwrt-25.12 有新提交时触发 build
+ #
+-# File: .github/workflows/update-checker.yml
+-# Description: Source code update checker
+-#
+-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
+-#
+-# This is free software, licensed under the MIT License.
+-# See /LICENSE for more information.
++# 相对原版的改动：
++#   * actions/cache@v3 → v6（v1 缓存服务已下线，v3 现在会直接失败/永远 miss）
++#   * 补 permissions（默认只读 token 创建不了 repository_dispatch）
++#   * peter-evans/repository-dispatch@v2 → gh api（少一个第三方 action）
++#   * 删除 Mattraks/delete-workflow-runs@v2 → gh run delete
++#   * cron 修正：`0 */72 * * *` 里小时字段最大 23，实际等价于每天 0 点，不是每 72 小时
+ #
+ 
+ name: Update Checker
++
++on:
++  workflow_dispatch:
++  schedule:
++    - cron: "0 4 */3 * *"   # 每 3 天 04:00（UTC）
++
++permissions:
++  contents: write
++  actions: write
++
++concurrency:
++  group: update-checker
++  cancel-in-progress: true
+ 
+ env:
+   REPO_URL: https://github.com/immortalwrt/immortalwrt
+   REPO_BRANCH: openwrt-25.12
+ 
+-on:
+-  workflow_dispatch:
+-  schedule:
+-    - cron: 0 */72 * * *
+-
+ jobs:
+   check:
+-    runs-on: ubuntu-latest
++    runs-on: ubuntu-24.04
++    timeout-minutes: 10
+ 
+     steps:
++      - name: 读取上游最新提交
++        id: head
++        run: |
++          sha="$(git ls-remote "$REPO_URL" "refs/heads/$REPO_BRANCH" | cut -f1)"
++          [ -n "$sha" ] || { echo "::error::读不到 $REPO_BRANCH 的最新提交"; exit 1; }
++          echo "sha=$sha" >> "$GITHUB_OUTPUT"
++          echo "上游 $REPO_BRANCH: $sha"
+ 
+-    - name: Get Commit Hash
+-      id: getHash
+-      run: |
+-        git clone --depth 1 $REPO_URL -b $REPO_BRANCH .
+-        echo "commitHash=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
++      - name: 记录本次看到的提交
++        run: echo "${{ steps.head.outputs.sha }}" > .commitHash
+ 
+-    - name: Compare Commit Hash
+-      id: cacheHash
+-      uses: actions/cache@v3
+-      with:
+-        path: .commitHash
+-        key: commitHash_${{ steps.getHash.outputs.commitHash }}
++      - name: 判断是否已构建过
++        id: cacheHash
++        uses: actions/cache@v6
++        with:
++          path: .commitHash
++          # 命中 = 这个 commit 已经触发过构建
++          key: commitHash_${{ env.REPO_BRANCH }}_${{ steps.head.outputs.sha }}
+ 
+-    - name: Save New Commit Hash
+-      if: steps.cacheHash.outputs.cache-hit != 'true'
+-      run: |
+-        echo ${{ steps.getHash.outputs.commitHash }} | tee .commitHash
++      - name: 触发编译
++        if: steps.cacheHash.outputs.cache-hit != 'true'
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          echo "上游有新提交，触发 build.yml"
++          gh api -X POST "repos/${{ github.repository }}/dispatches" \
++            -f event_type="Source Code Update" \
++            -f "client_payload[sha]=${{ steps.head.outputs.sha }}"
+ 
+-    - name: Trigger build
+-      if: steps.cacheHash.outputs.cache-hit != 'true'
+-      uses: peter-evans/repository-dispatch@v2
+-      with:
+-        token: ${{ github.token }}
+-        event-type: Source Code Update
+-
+-    - name: Delete workflow runs
+-      uses: Mattraks/delete-workflow-runs@v2
+-      with:
+-        retain_days: 0
+-        keep_minimum_runs: 2
++      - name: 清理旧运行记录
++        if: always()
++        continue-on-error: true
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          gh run list --workflow="Update Checker" --limit 50 --json databaseId --jq '.[].databaseId' 2>/dev/null \
++            | tail -n +6 \
++            | while read -r id; do gh run delete "$id" || true; done
+diff --git a/diy-part1.sh b/diy-part1.sh
+--- a/diy-part1.sh
++++ b/diy-part1.sh
+@@ -1,51 +1,97 @@
+ #!/bin/bash
+ #
+-# https://github.com/P3TERX/Actions-OpenWrt
+-# File name: diy-part1.sh
+-# Description: OpenWrt DIY script part 1 (Before Update feeds)
++# diy-part1.sh —— 在 feeds update / install 之后执行
+ #
+-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
++# 注意：本分支的步骤顺序和 P3TERX 模板是相反的（模板里 diy-part1 在 feeds 之前）。
++# 这里能直接改 feeds/ 里的内容，正是因为 feeds 已经装好了；别把步骤顺序调回去。
+ #
+-# This is free software, licensed under the MIT License.
+-# See /LICENSE for more information.
++# 做的事：
++#   1. 用 sbwml/packages_lang_golang 的 27.x 替换 feeds 里的 golang
++#      （tailscale 等包要求 Go >= 1.27.1，25.12 自带的不够）
++#   2. 从 feeds 里摘掉 v2ray-geodata / mosdns / luci-app-mosdns，改用 sbwml 的版本
++#   3. 克隆自定义插件到 package/
+ #
++# 相对分支原版的改动：
++#   * 所有克隆都加 --depth 1（原来 golang / mosdns / v2ray-geodata 是全量克隆）
++#   * `find ./ | grep Makefile | grep xxx | xargs rm -f` 换成定向删除 + 清悬空软链
++#     （原写法遍历整棵树，匹配为空时 xargs 还会执行一次无参数的 rm）
++#   * 每个插件克隆后检查 Makefile，路径写错立刻失败，而不是编译时少个包
++#   * 记录 pkg-revisions.txt，方便复现某一次构建
+ 
+-# Uncomment a feed source
+-#sed -i 's/^#\(.*helloworld\)/\1/' feeds.conf.default
++set -euo pipefail
+ 
+-# Add a feed source
+-#echo 'src-git helloworld https://github.com/fw876/helloworld' >>feeds.conf.default
+-#echo 'src-git passwall https://github.com/xiaorouji/openwrt-passwall' >>feeds.conf.default
++REVISIONS=""
++if [ -n "${GITHUB_WORKSPACE:-}" ]; then
++  REVISIONS="$GITHUB_WORKSPACE/pkg-revisions.txt"
++  : > "$REVISIONS"
++fi
+ 
+-#!/bin/bash
++# clone_pkg <目标目录> <仓库> [分支/tag]
++clone_pkg() {
++  local dir="$1" url="$2" ref="${3:-}"
++  local dest="package/$dir"
+ 
+-# 1. 清理可能存在的重复包 (防止编译冲突)
++  echo "==> $dir <= $url ${ref:+@ $ref}"
++  rm -rf "$dest"
++  if [ -n "$ref" ]; then
++    git clone --depth 1 --single-branch --branch "$ref" "$url" "$dest"
++  else
++    git clone --depth 1 --single-branch "$url" "$dest"
++  fi
++
++  if [ -z "$(find "$dest" -name Makefile -print -quit)" ]; then
++    echo "::error::$dest 里没有 Makefile，插件路径不对，编译时会被静默忽略" >&2
++    exit 1
++  fi
++
++  local sha
++  sha="$(git -C "$dest" rev-parse HEAD)"
++  echo "    $dir @ $sha"
++  if [ -n "$REVISIONS" ]; then
++    printf '%s %s %s\n' "$dir" "$url" "$sha" >> "$REVISIONS"
++  fi
++}
++
++# ---------------- 1. 替换 golang feed 到 1.27.x ----------------
++echo "==> 替换 golang feed -> sbwml/packages_lang_golang (27.x)"
+ rm -rf feeds/packages/lang/golang
+-git clone https://github.com/sbwml/packages_lang_golang -b 27.x feeds/packages/lang/golang
+-# 2. 强力清除 ImmortalWrt 自带的旧版 v2ray-geodata 和 mosdns
+-# 使用 feeds 命令卸载可以防止软链接残留
+-./scripts/feeds uninstall v2ray-geodata mosdns luci-app-mosdns || true      
+-# 彻底物理删除 feeds 目录中可能残存的源码文件夹
+-rm -rf feeds/packages/net/v2ray-geodata
+-rm -rf feeds/packages/net/mosdns
+-rm -rf feeds/luci/applications/luci-app-mosdns
+-find ./ | grep Makefile | grep v2ray-geodata | xargs rm -f
+-find ./ | grep Makefile | grep mosdns | xargs rm -f
+-rm -rf feeds/luci/applications/luci-app-lucky
+-rm -rf feeds/luci/applications/luci-app-easytier
+-rm -rf feeds/luci/applications/luci-app-adguardhome
+-rm -rf feeds/packages/net/v2ray-geodata
++git clone --depth 1 --single-branch -b 27.x \
++  https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
++if [ -z "$(find feeds/packages/lang/golang -name Makefile -print -quit)" ]; then
++  echo "::error::golang feed 替换后找不到 Makefile" >&2
++  exit 1
++fi
++echo "    golang feed @ $(git -C feeds/packages/lang/golang rev-parse --short HEAD)"
+ 
+-# 2. 克隆插件 (增加 --depth=1 加速编译)
+-echo "Cloning custom packages..."
+-git clone https://github.com/sbwml/luci-app-mosdns -b v5 package/mosdns
+-git clone https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
+-git clone --depth=1 https://github.com/gdy666/luci-app-lucky.git package/lucky
+-git clone --depth=1 https://github.com/EasyTier/luci-app-easytier.git package/luci-app-easytier
+-git clone --depth=1 https://github.com/rufengsuixing/luci-app-adguardhome.git package/luci-app-adguardhome
+-git clone --depth=1 https://github.com/timsaya/luci-app-bandix.git package/luci-app-bandix
+-git clone --depth=1 https://github.com/timsaya/openwrt-bandix.git package/openwrt-bandix
+-git clone --depth=1 https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git package/luci-app-tailscale-community
+-git clone --depth=1 https://github.com/qsyqn1/luci-app-onlineupgrade.git package/luci-app-onlineupgrade
+-# git clone -b dev https://github.com/Blueplanet20120/luci-app-romupdate.git
+-git clone --depth=1 https://github.com/vernesong/OpenClash.git package/OpenClash
++# ---------------- 2. 摘掉 feeds 里要覆盖的包 ----------------
++# 先删 package/feeds 下的软链，再删 feeds 里的源码目录；最后统一清一次悬空链接
++for p in v2ray-geodata mosdns luci-app-mosdns luci-app-lucky luci-app-easytier luci-app-adguardhome; do
++  for link in package/feeds/*/"$p"; do
++    if [ -e "$link" ] || [ -L "$link" ]; then
++      echo "移除 feeds 包: $link"
++      rm -rf "$link"
++    fi
++  done
++done
++rm -rf feeds/packages/net/v2ray-geodata \
++       feeds/packages/net/mosdns \
++       feeds/luci/applications/luci-app-mosdns \
++       feeds/luci/applications/luci-app-lucky \
++       feeds/luci/applications/luci-app-easytier \
++       feeds/luci/applications/luci-app-adguardhome
++find package/feeds -maxdepth 2 -xtype l -delete 2>/dev/null || true
++
++# ---------------- 3. 自定义插件 ----------------
++# 想固定版本就把分支名换成 commit SHA，构建才可复现
++clone_pkg mosdns                          https://github.com/sbwml/luci-app-mosdns v5
++clone_pkg v2ray-geodata                   https://github.com/sbwml/v2ray-geodata
++clone_pkg lucky                           https://github.com/gdy666/luci-app-lucky
++clone_pkg luci-app-easytier               https://github.com/EasyTier/luci-app-easytier
++clone_pkg luci-app-adguardhome            https://github.com/rufengsuixing/luci-app-adguardhome
++clone_pkg luci-app-bandix                 https://github.com/timsaya/luci-app-bandix
++clone_pkg openwrt-bandix                  https://github.com/timsaya/openwrt-bandix
++clone_pkg luci-app-tailscale-community    https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
++clone_pkg luci-app-onlineupgrade          https://github.com/qsyqn1/luci-app-onlineupgrade
++clone_pkg OpenClash                       https://github.com/vernesong/OpenClash
++
++echo "==> diy-part1.sh 完成"
+diff --git a/diy-part2.sh b/diy-part2.sh
+--- a/diy-part2.sh
++++ b/diy-part2.sh
+@@ -1,22 +1,50 @@
+ #!/bin/bash
+ #
+-# https://github.com/P3TERX/Actions-OpenWrt
+-# File name: diy-part2.sh
+-# Description: OpenWrt DIY script part 2 (After Update feeds)
++# diy-part2.sh —— 在 feeds、diy-part1、.config 都就位之后执行
+ #
+-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
+-#
+-# This is free software, licensed under the MIT License.
+-# See /LICENSE for more information.
++# 相对分支原版的改动：
++#   * 默认 LAN 地址统一成变量（原注释写 10.10.0.1、代码写 10.0.0.2）
++#   * 改 IP 失败时会警告，不再静默保持 192.168.1.1
++#   * Rust CI LLVM 的 patch 加了"是否命中"的判断（上游改了写法就不会白改）
++#   * 从 workflow 的编译步骤搬过来 tailscale 的临时禁用逻辑，用 ENABLE_TAILSCALE 控制
+ 
+-# ====================== 你的基础修改 ======================
++set -euo pipefail
+ 
+-# 1. 修改默认 IP 为 10.10.0.1
+-sed -i 's/192.168.1.1/10.0.0.2/g' package/base-files/files/bin/config_generate
++LAN_IP="${LAN_IP:-10.0.0.2}"
+ 
+-# Rust 1.96.0's CI LLVM artifact can return 404. Build LLVM from source instead
+-# of downloading that artifact; this matches the upstream package's workaround.
+-RUST_MAKEFILE="feeds/packages/lang/rust/Makefile"
+-if [ -f "$RUST_MAKEFILE" ]; then
+-  sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RUST_MAKEFILE"
++# ---------------- 1. 默认 LAN 地址 ----------------
++GEN="package/base-files/files/bin/config_generate"
++if [ -f "$GEN" ] && grep -q '192\.168\.1\.1' "$GEN"; then
++  sed -i "s/192\.168\.1\.1/$LAN_IP/g" "$GEN"
++  echo "默认 LAN 地址: $LAN_IP"
++else
++  echo "::warning::没能在 $GEN 里找到 192.168.1.1，默认 LAN 地址未修改，请人工确认"
+ fi
++
++# ---------------- 2. Rust CI LLVM 工件 404 的规避 ----------------
++# Rust 1.96.0 的 CI LLVM 工件可能 404，改成源码编 LLVM（与上游包里的 workaround 一致）
++RUST_MK="feeds/packages/lang/rust/Makefile"
++if [ -f "$RUST_MK" ]; then
++  if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
++    sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RUST_MK"
++    echo "已关闭 Rust CI LLVM 下载（改为源码编译）"
++  else
++    echo "Rust Makefile 里没有 download-ci-llvm=true，跳过（上游可能已修）"
++  fi
++else
++  echo "::warning::没找到 $RUST_MK，Rust 相关包可能受影响"
++fi
++
++# ---------------- 3. tailscale 临时禁用 ----------------
++# tailscale 要求 Go >= 1.27.1，而 25.12 自带的 golang 版本不够；虽然 diy-part1 已经把
++# golang feed 换成 27.x，但这条链路还没验证通过，先用输入开关控制：
++#   打开方式：workflow 手动运行时勾选 enable_tailscale
++if [ "${ENABLE_TAILSCALE:-false}" != "true" ]; then
++  if grep -qE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config; then
++    n="$(grep -cE '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$' .config)"
++    sed -i -E '/^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community[^=]*)=y$/d' .config
++    echo "已临时移除 tailscale 相关配置（$n 项），如需保留请勾选 enable_tailscale"
++  fi
++fi
++
++echo "==> diy-part2.sh 完成"
+diff --git a/install-env.sh b/install-env.sh
+--- a/install-env.sh
++++ b/install-env.sh
+@@ -1,12 +1,27 @@
+-#!/bin/sh
+-id
+-sudo apt update -y
+-sudo apt full-upgrade -y
+-sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+-  bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+-  g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+-  libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+-  libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+-  ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+-  python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+-  upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
++#!/usr/bin/env bash
++#
++# install-env.sh —— 编译依赖（内容 = 分支原版 workflow 里那份 apt 列表）
++#
++# 本地编译：  sudo ./install-env.sh
++# CI 里：     sudo -E bash ./install-env.sh
++#
++# 以前 apt 列表写在 workflow 里，本地编译没得用；现在两份合成一份。
++# 加包就往这里加，CI 会跟着变。
++
++set -euo pipefail
++
++if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; else SUDO=""; fi
++export DEBIAN_FRONTEND=noninteractive
++
++$SUDO apt-get update
++$SUDO apt-get install -y --no-install-recommends \
++  ack antlr3 asciidoc autoconf automake autopoint \
++  binutils bison build-essential bzip2 ccache clang cmake cpio curl \
++  device-tree-compiler ecj fastjar flex gawk gettext git g++ \
++  libglib2.0-dev libgmp3-dev libmpc-dev libmpfr-dev libncurses-dev \
++  libreadline-dev libssl-dev libtool llvm lld make nano ninja-build \
++  p7zip p7zip-full patch pkgconf python3 python3-dev python3-setuptools \
++  python3-pyelftools qemu-utils rsync scons squashfs-tools subversion swig \
++  texinfo uglifyjs unzip vim wget xz-utils zlib1g-dev
++
++$SUDO apt-get clean
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,7 +1,74 @@
+-frok自:https://github.com/P3TERX/Actions-OpenWrt
+-修改config，增加常用插件，固件容量，驱动等
+-修改diy-part2.sh：diy后台登陆logo，页脚信息
+-修改插件源:diy-part1.sh
+-优化工作流文件：避免插件多的时候资源不够，容易报错。
++# immoralwrt-x86-64
+ 
+-感谢：P3TERX
++Fork 自 [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt)，
++用 GitHub Actions 给 x86-64 设备自动编译 [immortalwrt](https://github.com/immortalwrt/immortalwrt) 固件。
++
++- 上游分支：`openwrt-25.12`
++- 目标：`x86/64` → `generic`（squashfs / ext4，legacy / EFI 全套 + `rootfs.tar.gz`）
++- 触发：每 3 天检查上游提交自动触发，或在 Actions 页面手动 `Run workflow`
++
++## 工作流
++
++| 文件 | 作用 |
++| --- | --- |
++| `.github/workflows/ImmortalWrt-builder.yml` | 编译 + 发布 |
++| `.github/workflows/update-checker.yml` | 上游提交检测，有更新就 dispatch 一次构建 |
++| `diy-part1.sh` | feeds 装好之后：换 golang feed、摘掉要覆盖的 feeds 包、克隆自定义插件 |
++| `diy-part2.sh` | 写配置阶段：默认 LAN 地址、Rust LLVM workaround、tailscale 开关 |
++| `install-env.sh` | 编译依赖（CI 和本地共用） |
++| `required-symbols.txt` | `make defconfig` 之后的配置核对清单 |
++| `config.append` | 只跟构建方式有关的配置开关（镜像大小等） |
++
++> 注意步骤顺序：`feeds update/install` → `diy-part1` → 写 `.config`/`files` → `diy-part2` →
++> `make defconfig`。`diy-part1` 之所以能直接改 `feeds/`，就是因为它跑在 feeds 之后，
++> 别把这个顺序调回 P3TERX 模板的"feeds 之前"。
++
++## 产物
++
++每次成功构建会：
++
++1. 上传 artifact `OpenWrt_firmware_x86-64_<日期>`（保留 14 天）；
++2. 发一个 tag 为 `YYYY.MM.DD-HHMM` 的 Release，附件里带
++   `sha256sums`、`build-info.txt`、`config.actual`、`config.dropped`、`pkg-revisions.txt`；
++3. 删掉除最新 3 个之外的旧 Release 和除最近 5 次之外的旧 run。
++
++`build-info.txt` 记录了上游 commit、`.config` 的 sha256、构建机配置；
++`config.dropped` 是"原来 `=y`、`defconfig` 之后消失"的符号清单 —— 换分支或改插件后先看它。
++
++## 缓存
++
++- `dl`（源码包）：按分支 + `.config`/DIY 脚本的 hash 做 key；
++- `.ccache`：OpenWrt 的 ccache 默认目录是 `$(TOPDIR)/.ccache`
++  （由 workflow 自动追加 `CONFIG_DEVEL=y` + `CONFIG_CCACHE=y` 开启，上限 1 GB）。
++
++GitHub 的仓库缓存总额度是 10 GB，`dl` 和 ccache 共用，所以 ccache 上限设得比较保守；
++觉得 ccache 抢了 `dl` 的空间就把 `CCACHE_MAXSIZE` 调小。
++
++## 关于 tailscale
++
++`luci-app-tailscale-community` / `tailscale` 要求 Go >= 1.27.1，25.12 自带的 golang 版本不够。
++`diy-part1` 已把 golang feed 换成 `sbwml/packages_lang_golang@27.x`，但这条链路还没完全验证，
++所以默认仍在 `diy-part2` 里把这三组配置移出固件。
++
++想试：Actions → Run workflow → 勾选 `enable_tailscale`。
++如果构建失败，看日志里 tailscale 包的 Go 版本报错，再决定是继续用 golang 27.x feed 还是等上游。
++
++## 本地编译
++
++```bash
++sudo ./install-env.sh
++git clone --depth 1 -b openwrt-25.12 https://github.com/immortalwrt/immortalwrt openwrt
++cd openwrt
++./scripts/feeds update -a && ./scripts/feeds install -a
++bash ../diy-part1.sh
++cp ../.config .config && cat ../config.append >> .config
++bash ../diy-part2.sh
++make defconfig
++make -j$(nproc)
++```
++
++## 修改配置
++
++在本地 `make menuconfig` 之后，用 `./scripts/diffconfig.sh > .config` 生成精简配置，
++或者直接把 `openwrt/.config` 整份拷回仓库根目录（当前仓库用的是完整配置）。
++改完记得看下次构建的 `config.dropped`，确认没有意外丢包。
+diff --git a/required-symbols.txt b/required-symbols.txt
+new file mode 100644
+--- /dev/null
++++ b/required-symbols.txt
+@@ -0,0 +1,27 @@
++# required-symbols.txt
++#
++# workflow 在 `make defconfig` 之后逐行核对，规则：
++#   ! 开头  → 缺失 = ::error::，构建失败（硬指标）
++#   其余    → 缺失 = ::warning::，构建继续（自己加的插件）
++#
++# 为什么需要：make defconfig 会把"上游已改名 / 插件没克隆成功"的符号静默删掉，
++# 构建照样全绿，刷进去才发现少功能。
++#
++# 注意：tailscale 相关符号故意不列 —— 当前策略是默认移除，列进来会每次报警告。
++
++# ---- 目标与镜像格式（硬指标）----
++!CONFIG_TARGET_x86_64_DEVICE_generic=y
++!CONFIG_TARGET_IMAGES_GZIP=y
++
++# ---- 自定义插件（缺失只告警）----
++CONFIG_PACKAGE_lucky=y
++CONFIG_PACKAGE_luci-app-lucky=y
++CONFIG_PACKAGE_luci-app-easytier=y
++CONFIG_PACKAGE_luci-app-adguardhome=y
++CONFIG_PACKAGE_adguardhome=y
++CONFIG_PACKAGE_luci-app-bandix=y
++CONFIG_PACKAGE_bandix=y
++CONFIG_PACKAGE_mosdns=y
++CONFIG_PACKAGE_luci-app-mosdns=y
++CONFIG_PACKAGE_luci-app-onlineupgrade=y
++CONFIG_PACKAGE_luci-app-openclash=y
+diff --git a/config.append b/config.append
+new file mode 100644
+--- /dev/null
++++ b/config.append
+@@ -0,0 +1,10 @@
++# config.append
++#
++# 构建时会被追加到 .config 之后（workflow 的"写入 .config 与 files"步骤），
++# 用来放"跟固件功能无关、只跟构建方式有关"的开关，这样以后更新 .config 不会把它们冲掉。
++
++# 镜像体积：当前 .config 里 CONFIG_TARGET_ROOTFS_PARTSIZE=6144，也就是每张 img 6 GiB。
++# x86 一次会产出 squashfs/ext4 × legacy/efi 共 4 张 img，加 rootfs.tar.gz，
++# 上传 artifact、传 Release、以及设备上下载都按这个尺寸算。
++# 用不到 6 GiB 的话降到 2048 之类，构建和传输都会明显快：
++#CONFIG_TARGET_ROOTFS_PARTSIZE=2048
