@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       enable_tailscale:
-        description: "保留 tailscale（默认关闭：golang 版本约束未解决前会编译失败）"
+        description: "编译 tailscale（golang1.27 = Go 1.27.4，已满足 >=1.27.1）"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write   # 发布 Release / 打 tag
