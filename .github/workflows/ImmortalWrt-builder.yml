@@ -117,16 +117,6 @@ jobs:
           git log -1 --format='上游提交: %h %ad %s' --date=iso
           ln -sfn "$WORKDIR/openwrt" "$GITHUB_WORKSPACE/openwrt"
 
-      # 必须放在 clone 之后：原版先恢复缓存再 `rm -rf openwrt`，等于每次都没缓存
-      - name: 恢复 dl 缓存
-        uses: actions/cache@v6
-        with:
-          path: ${{ env.WORKDIR }}/openwrt/dl
-          key: dl-${{ runner.os }}-${{ env.REPO_BRANCH }}-${{ hashFiles('.config', 'diy-part1.sh', 'diy-part2.sh') }}
-          restore-keys: |
-            dl-${{ runner.os }}-${{ env.REPO_BRANCH }}-
-            dl-${{ runner.os }}-
-
       - name: 恢复 ccache 缓存
         uses: actions/cache@v6
         with:
@@ -148,6 +138,30 @@ jobs:
           if [ -e "$FEEDS_CONF" ]; then cp -f "$FEEDS_CONF" openwrt/feeds.conf.default; fi
           chmod +x "$DIY_P1_SH"
           ( cd openwrt && bash "$GITHUB_WORKSPACE/$DIY_P1_SH" )
+
+      - name: 生成 dl 缓存键
+        id: dl-cache-key
+        run: |
+          cd openwrt
+          packages_sha="$(git -C feeds/packages rev-parse HEAD)"
+          luci_sha="$(git -C feeds/luci rev-parse HEAD)"
+          config_sha="${{ hashFiles('.config', 'diy-part1.sh', 'diy-part2.sh') }}"
+          echo "value=dl-${{ runner.os }}-$UPSTREAM_SHA-$packages_sha-$luci_sha-$config_sha" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 dl 缓存
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.WORKDIR }}/openwrt/dl
+          key: ${{ steps.dl-cache-key.outputs.value }}
+          restore-keys: |
+            dl-${{ runner.os }}-${{ env.UPSTREAM_SHA }}-
+            dl-${{ runner.os }}-
+
+      - name: 清理 Go 模块缓存
+        run: |
+          cd openwrt
+          rm -rf dl/go-mod-cache
+          echo "已清理 dl/go-mod-cache，防止旧模块版本或不完整模块参与编译"
 
       - name: 写入 .config 与 files
         run: |
